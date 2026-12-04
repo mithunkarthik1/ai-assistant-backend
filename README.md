@@ -158,37 +158,6 @@ Copy `.env.example` to `.env` and fill in your credentials:
 ```powershell
 Copy-Item .env.example .env
 ```
-
-Key RAG & storage settings in `.env`:
-
-```env
-BACKEND_HOST=0.0.0.0
-BACKEND_PORT=8001
-PROJECT_API_HOST=0.0.0.0
-PROJECT_API_PORT=9000
-
-DATABASE_URL=postgresql+psycopg://postgres:your_password@host.docker.internal:5432/chatbot_db
-QDRANT_URL=https://your-cluster-id.eu-central-1-0.aws.cloud.qdrant.io:6333
-QDRANT_API_KEY=your_qdrant_api_key
-QDRANT_COLLECTION=document_chunks
-
-POLICY_FILE_PATH=data/WorkPilot_Company_Policy.pdf
-
-CHUNK_SIZE=1000
-CHUNK_OVERLAP=200
-TOP_K=6
-MIN_SIMILARITY=0.60
-
-EMBEDDING_PROVIDER=fastembed
-EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
-EMBEDDING_DIMENSION=384
-
-LLM_API_KEY=your_llm_api_key
-LLM_MODEL=gemini-3.5-flash-lite
-LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta
-LLM_TEMPERATURE=0.6
-```
-
 ---
 
 ## Run & Test
