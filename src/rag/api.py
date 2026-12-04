@@ -1,4 +1,5 @@
 import logging
+import mimetypes
 import uuid
 from pathlib import Path
 from typing import Any
@@ -75,33 +76,47 @@ async def get_chat_history(
         ) from e
 
 
-@router.get(
-    "/pdf",
-    summary="Download or view the official WorkPilot Company Policy Handbook (PDF)",
+# ============================================================
+# DOCUMENT MANAGEMENT & INCREMENTAL UPLOAD ROUTERS
+# ============================================================
+
+
+@documents_router.get(
+    "/default/file",
+    summary="Download or view the default document file",
 )
-async def get_policy_pdf(
+async def get_default_document_file(
     current_user: dict[str, Any] | None = Depends(get_optional_current_user),
 ) -> FileResponse:
     """
-    Serves the official company policy PDF document for inline browser viewing.
+    Serves the configured default document file (PDF, DOCX, TXT, MD, etc.) for inline browser viewing.
     """
     try:
-        pdf_path = get_policy_file_path()
-        if not pdf_path.exists():
-            logger.info("PDF handbook not found on disk; generating fresh copy...")
-            generate_company_policy_pdf(pdf_path)
+        file_path = get_policy_file_path()
+        if not file_path.exists():
+            logger.info("Default document file not found on disk; generating fallback copy...")
+            generate_company_policy_pdf(file_path)
 
-        if not pdf_path.exists():
-            logger.error("Policy PDF could not be found or generated at: %s", pdf_path)
+        if not file_path.exists():
+            logger.error("Default document file could not be found or generated at: %s", file_path)
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Policy PDF document not found.",
+                detail="Default document file not found.",
             )
 
-        fname = pdf_path.name
+        fname = file_path.name
+        ext_media_types = {
+            ".md": "text/markdown; charset=utf-8",
+            ".markdown": "text/markdown; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }
+        guessed_type, _ = mimetypes.guess_type(fname)
+        media_type = ext_media_types.get(file_path.suffix.lower()) or guessed_type or "application/octet-stream"
+
         return FileResponse(
-            path=str(pdf_path),
-            media_type="application/pdf",
+            path=str(file_path),
+            media_type=media_type,
             filename=fname,
             content_disposition_type="inline",
             headers={
@@ -113,30 +128,11 @@ async def get_policy_pdf(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error serving policy PDF: %s", e, exc_info=True)
+        logger.error("Error serving default document file: %s", e, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An error occurred while accessing the policy PDF.",
+            detail="An error occurred while accessing the default document file.",
         ) from e
-
-
-@router.get(
-    "/policy-pages",
-    summary="Get structured company policy pages for interactive viewer and search",
-)
-@require_auth()
-async def get_policy_pages(
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    """
-    Returns structured page-by-page JSON policy data for client-side handbook viewer.
-    """
-    return {"pages": POLICY_PAGES}
-
-
-# ============================================================
-# DOCUMENT MANAGEMENT & INCREMENTAL UPLOAD ROUTERS
-# ============================================================
 
 @documents_router.post(
     "/upload",
