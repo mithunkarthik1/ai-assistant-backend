@@ -269,7 +269,7 @@ def test_qdrant_rag_pipeline():
         "message": "What is the ergonomic home office stipend and what is the daily meals allowance limit?",
         "session_id": "test-session-qdrant-42",
     }
-    chat_res = http_post_json(f"{BASE_URL}/rag/query", query_payload)
+    chat_res = http_post_json(f"{BASE_URL}/assistant/chat", query_payload)
     print("\nAnswer:\n", chat_res.get("answer"))
     print("\nSources:")
     for s in chat_res.get("sources", []):

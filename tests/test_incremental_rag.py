@@ -230,7 +230,7 @@ def run_tests():
     query_payload = {
         "message": "What is the home office ergonomic stipend and what is the daily meals allowance limit?"
     }
-    chat_res = post_json(f"{BASE_URL}/chat", query_payload)
+    chat_res = post_json(f"{BASE_URL}/assistant/chat", query_payload)
     print("\nChat Answer:\n", chat_res["answer"])
     print("\nSources Returned:")
     for s in chat_res.get("sources", []):

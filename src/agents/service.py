@@ -48,11 +48,12 @@ class AgentLLM:
                 "Install langchain-openai to use the configured OpenAI-compatible LLM."
             ) from exc
 
+        self.agent_settings = agent_settings
         self.model = ChatOpenAI(
             api_key=agent_settings.llm_api_key or "local",
             base_url=agent_settings.llm_base_url,
             model=agent_settings.llm_model,
-            temperature=0.0,
+            temperature=agent_settings.llm_temperature,
             timeout=30.0,
         )
 
@@ -96,6 +97,7 @@ class AgentLLM:
         decision: AgentDecision,
         tool_result: dict[str, Any] | None = None,
         tool_error: str | None = None,
+        temperature: float | None = None,
     ) -> str:
         """Generate the final response after direct reasoning or tool execution."""
         context = {
@@ -111,10 +113,11 @@ class AgentLLM:
             f"Agent context: {json.dumps(context, ensure_ascii=False, default=str)}\n"
             f"User request: {request}"
         )
+        effective_temp = temperature if temperature is not None else self.agent_settings.llm_temperature
         answer = await self._invoke(
             "You are AI Assistant , an intelligent workplace AI assistant that helps users with their projects, tasks, and documents.",
             prompt,
-            temperature=0.6,
+            temperature=effective_temp,
         )
         if not answer.strip():
             raise AgentResponseError("The LLM returned an empty response.")
@@ -288,6 +291,7 @@ class AgentGraphState(TypedDict, total=False):
     current_project_id: str | None
     project_id: str | None
     preferred_route: str | None
+    temperature: float | None
     decision: AgentDecision
     tool_result: dict[str, Any] | None
     tool_error: str | None
@@ -383,6 +387,7 @@ class ProjectAgentGraph:
                 decision=decision,
                 tool_result=state.get("tool_result"),
                 tool_error=state.get("tool_error"),
+                temperature=state.get("temperature"),
             )
         except Exception as exc:
             logger.error("Agent final response failed: %s", exc, exc_info=True)
@@ -397,6 +402,7 @@ class ProjectAgentGraph:
         current_project_id: str | None = None,
         project_id: str | None = None,
         preferred_route: str | None = None,
+        temperature: float | None = None,
     ) -> AgentGraphState:
         """Invoke the compiled graph with a clean request state."""
         state: AgentGraphState = {
@@ -405,6 +411,7 @@ class ProjectAgentGraph:
             "current_project_id": current_project_id,
             "project_id": project_id,
             "preferred_route": preferred_route,
+            "temperature": temperature,
         }
         return await self.graph.ainvoke(state)
 
@@ -477,6 +484,7 @@ class AgentService:
             current_project_id=session.current_project_id,
             project_id=request.project_id,
             preferred_route=request.preferred_route,
+            temperature=request.temperature,
         )
         decision = result["decision"]
         answer = result.get("final_response", "I couldn't generate a response.")

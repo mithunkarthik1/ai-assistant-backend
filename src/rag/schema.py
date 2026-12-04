@@ -22,6 +22,7 @@ class ChatRequest(BaseModel):
     document_id: str | None = Field(default=None, description="Optional document filter")
     history: list[dict[str, Any]] = Field(default=[], description="Optional conversational history turns")
     chat_history: list[dict[str, Any]] | None = Field(default=None, description="Alias for conversational history turns")
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0, description="Optional temperature override for LLM generation (0.0 = deterministic, 1.0 = creative)")
 
 
 class ChatResponse(BaseModel):

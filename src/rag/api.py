@@ -5,16 +5,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.database.connection import get_db
 from src.auth.dependancy import get_current_user, get_optional_current_user, require_auth
-from src.rag.model import ChatSession
 from src.rag.schema import (
     ChatMessageResponse,
-    ChatRequest,
-    ChatResponse,
     DocumentDetailResponse,
     DocumentInfoResponse,
     DocumentUploadResponse,
@@ -24,94 +20,27 @@ from src.rag.service import (
     ExtractionError,
     POLICY_DOC_ID,
     POLICY_FILENAME,
-    POLICY_PAGES,
     delete_document,
-    generate_company_policy_pdf,
     get_document_detail,
     get_documents,
-    get_policy_file_path,
     normalize_extracted_pdf_text,
     process_document_upload,
+)
+from src.utils.policy_pdf import (
+    POLICY_PAGES,
+    generate_company_policy_pdf,
+    get_policy_file_path,
 )
 
 logger = logging.getLogger("src.rag.api")
 router = APIRouter(prefix="/chat", tags=["chat"])
 documents_router = APIRouter(prefix="/documents", tags=["documents"])
-rag_router = APIRouter(prefix="/rag", tags=["rag"])
-
-
-@router.post(
-    "",
-    response_model=ChatResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Ask a question about company policies",
-)
-@router.post(
-    "/",
-    response_model=ChatResponse,
-    include_in_schema=False,
-)
-@require_auth()
-async def chat_with_policy(
-    request: ChatRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> ChatResponse:
-    """
-    Submits a user question to the RAG pipeline and returns the grounded LLM answer
-    along with source document citations.
-    """
-    logger.info(
-        "Incoming chat request from user %s: '%s' (session_id=%s)",
-        current_user.get("sub"),
-        request.message,
-        request.session_id,
-    )
-    try:
-        service = ChatService(db)
-        response = await service.chat(request)
-        logger.info(
-            "Chat response generated successfully (sources=%d, show_pdf=%s)",
-            len(response.sources),
-            response.show_pdf,
-        )
-        return response
-    except Exception as e:
-        logger.error("Unhandled exception in chat_with_policy endpoint: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process chat query: {str(e)}",
-        ) from e
-
-
-@rag_router.post(
-    "/query",
-    response_model=ChatResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Execute RAG query with Qdrant vector retrieval and LLM generation",
-)
-@require_auth()
-async def query_rag_endpoint(
-    request: ChatRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> ChatResponse:
-    """
-    Submits user question to RAG pipeline via Qdrant similarity search and LLM synthesis.
-    """
-    return await chat_with_policy(request, db, current_user)
 
 
 @router.get(
     "/history",
     response_model=list[ChatMessageResponse],
     summary="Get recent conversation history",
-)
-@router.get(
-    "/{document_id}/history",
-    response_model=list[ChatMessageResponse],
-    summary="Get recent conversation history (legacy compatibility)",
-    include_in_schema=False,
 )
 @require_auth()
 async def get_chat_history(
@@ -139,39 +68,6 @@ async def get_chat_history(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve conversation history.",
-        ) from e
-
-
-@router.get(
-    "/sessions",
-    summary="Get all conversation sessions",
-)
-@require_auth()
-async def get_chat_sessions(
-    db: AsyncSession = Depends(get_db),
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> list[dict[str, Any]]:
-    """
-    Retrieves all chat sessions ordered by most recently updated.
-    """
-    try:
-        stmt = select(ChatSession).order_by(ChatSession.updated_at.desc())
-        res = await db.execute(stmt)
-        sessions = res.scalars().all()
-        return [
-            {
-                "id": s.id,
-                "title": s.title,
-                "created_at": s.created_at,
-                "updated_at": s.updated_at,
-            }
-            for s in sessions
-        ]
-    except Exception as e:
-        logger.error("Failed to fetch chat sessions: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to retrieve chat sessions.",
         ) from e
 
 
@@ -243,13 +139,6 @@ async def get_policy_pages(
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_200_OK,
     summary="Upload PDF, DOCX, or TXT for incremental RAG indexing",
-)
-@router.post(
-    "/upload",
-    response_model=DocumentUploadResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Upload PDF, DOCX, or TXT for incremental RAG indexing (chat alias)",
-    include_in_schema=False,
 )
 @require_auth()
 async def upload_document(
@@ -502,11 +391,12 @@ async def get_document_media(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document ID format.") from e
 
     clean_name = Path(image_name).name
+    backend_media = Path(__file__).resolve().parent.parent.parent / "data" / "media"
     candidates = [
+        backend_media / str(doc_uuid) / clean_name,
+        backend_media / clean_name,
         Path("data/media") / str(doc_uuid) / clean_name,
         Path("data/media") / clean_name,
-        Path("../data/media") / str(doc_uuid) / clean_name,
-        Path("../data/media") / clean_name,
         Path("/app/data/media") / str(doc_uuid) / clean_name,
         Path("/app/data/media") / clean_name,
         Path("/app/data") / clean_name,

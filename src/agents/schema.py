@@ -35,6 +35,12 @@ class AgentRequest(BaseModel):
         default=None,
         description="Optional route selected by an upstream orchestrator",
     )
+    temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="Optional temperature override for LLM generation (0.0 = deterministic, 1.0 = creative)",
+    )
 
 
 class AgentResponse(BaseModel):

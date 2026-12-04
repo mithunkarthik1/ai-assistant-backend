@@ -221,8 +221,35 @@ class UnifiedAssistantService:
         # Only ask when genuinely competing documents are found within margin and threshold,
         # AND user has not selected 'both' and query is not a comparison query
         if matching_chunks and not is_both_selected and not is_comparison_query(request.message):
-            from src.rag.service import get_competing_documents, format_clarification_message
+            from src.rag.service import (
+                format_clarification_message,
+                get_competing_documents,
+                narrow_competing_documents_by_content,
+            )
             competing = get_competing_documents(matching_chunks, request.message)
+            if competing:
+                winner_did = await narrow_competing_documents_by_content(
+                    competing, request.message, db, matching_chunks
+                )
+                if winner_did:
+                    response = await rag_factory(db).chat(
+                        ChatRequest(
+                            message=request.message,
+                            session_id=session_id,
+                            document_id=winner_did,
+                            history=session.messages,
+                            temperature=request.temperature,
+                        )
+                    )
+                    self.store.append(session_id, request.message, response.answer, session.current_project_id)
+                    return AssistantResponse(
+                        answer=response.answer,
+                        route="policy",
+                        session_id=session_id,
+                        sources=response.sources,
+                        show_pdf=response.show_pdf,
+                    )
+
             if competing:
                 clarification_answer = format_clarification_message(competing)
                 self.store.append(session_id, request.message, clarification_answer, session.current_project_id)
@@ -246,6 +273,7 @@ class UnifiedAssistantService:
                     message=request.message,
                     session_id=session_id,
                     history=session.messages,
+                    temperature=request.temperature,
                 )
             )
             self.store.append(session_id, request.message, response.answer, session.current_project_id)
@@ -274,6 +302,7 @@ class UnifiedAssistantService:
                     message=request.message,
                     session_id=session_id,
                     history=session.messages,
+                    temperature=request.temperature,
                 )
             )
             self.store.append(session_id, request.message, response.answer, session.current_project_id)
@@ -292,6 +321,7 @@ class UnifiedAssistantService:
                 project_id=request.project_id or decision.project_id,
                 history=session.messages,
                 preferred_route="project_api" if decision.route == "project" else "direct",
+                temperature=request.temperature,
             )
         )
         self.store.append(session_id, request.message, agent_response.answer, session.current_project_id)

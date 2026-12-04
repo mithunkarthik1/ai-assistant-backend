@@ -1,7 +1,7 @@
 """
 Comprehensive RAG Service module for AI Assistant.
 Contains the entire LangChain pipeline, FastEmbed embedding generation,
-dual-mode vector search (PostgreSQL pgvector + local embedded fallback),
+dual-mode vector search (PostgreSQL + Qdrant Vector Database),
 LLM answer synthesis, and chat persistence.
 """
 import hashlib
@@ -15,13 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-import numpy as np
-from fastembed import TextEmbedding
 from langchain_core.documents import Document
-from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,6 +41,23 @@ from src.rag.schema import (
     DocumentInfoResponse,
     DocumentUploadResponse,
     SourceChunk,
+)
+from src.utils.llm import (
+    embed_query,
+    embed_texts,
+    get_embedding_model,
+    get_llm,
+)
+from src.utils.ocr import (
+    _clean_ocr_text,
+    extract_ocr_from_image_bytes,
+    extract_ocr_from_scanned_png,
+    is_ocr_available,
+)
+from src.utils.policy_pdf import (
+    POLICY_PAGES,
+    generate_company_policy_pdf,
+    get_policy_file_path,
 )
 
 logger = logging.getLogger("src.rag.service")
@@ -132,169 +145,6 @@ def normalize_extracted_pdf_text(text: str) -> str:
     return "\n\n".join(final_blocks)
 
 
-def _clean_ocr_text(text: str) -> str:
-    """
-    Cleans raw OCR text by removing stray symbol lines and noise.
-    """
-    if not text:
-        return ""
-    cleaned_lines = []
-    for line in text.splitlines():
-        trimmed = line.strip()
-        if not trimmed:
-            continue
-        alnums = re.findall(r"[A-Za-z0-9]", trimmed)
-        # Drop lines that are pure symbols or single punctuation marks
-        if len(alnums) < 2 and len(trimmed) < 4:
-            continue
-        # Drop lines with excessive non-alphanumeric noise (> 75% symbols)
-        if len(trimmed) >= 4 and (len(alnums) / len(trimmed)) < 0.25:
-            continue
-        cleaned_lines.append(trimmed)
-    result = "\n".join(cleaned_lines).strip()
-    return result if len(result) >= 5 else ""
-
-
-def extract_ocr_from_image_bytes(img_bytes: bytes, context_hint: str = "") -> str:
-    """
-    Extracts text from an embedded image (PNG, JPEG, etc.) using PyTesseract,
-    with diagram and schema intelligence for ER Diagrams and technical flowcharts.
-    """
-    if not img_bytes:
-        return ""
-    try:
-        import pytesseract
-        from PIL import Image
-    except ImportError:
-        logger.warning("pytesseract or PIL is not installed; skipping image OCR.")
-        return ""
-
-    try:
-        img = Image.open(io.BytesIO(img_bytes))
-        if img.width < 25 or img.height < 25:
-            return ""
-
-        # Handle alpha channel (transparency in PNGs)
-        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            bg.paste(img, mask=img.split()[3])
-            img = bg
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-
-        # Multi-pass OCR
-        text3 = pytesseract.image_to_string(img, config="--psm 3").strip()
-        text6 = pytesseract.image_to_string(img, config="--psm 6").strip()
-        text11 = pytesseract.image_to_string(img, config="--psm 11").strip()
-
-        w, h = img.size
-        text_up = ""
-        if w < 2400 and h < 2400:
-            img_up = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-            t_up6 = pytesseract.image_to_string(img_up, config="--psm 6").strip()
-            t_up11 = pytesseract.image_to_string(img_up, config="--psm 11").strip()
-            text_up = max([t_up6, t_up11], key=len)
-
-        candidates = [text3, text6, text11, text_up]
-        best_ocr = _clean_ocr_text(max(candidates, key=len))
-
-        # Check if this image represents a Database Entity Relationship (ER) Diagram
-        hint_lower = context_hint.lower()
-        combined_text_check = (hint_lower + " " + best_ocr.lower())
-        is_er_diagram = (
-            "er diagram" in hint_lower
-            or "entity relationship" in hint_lower
-            or ("diagram" in hint_lower and ("table" in combined_text_check or "dbdiagram" in combined_text_check or "gerligane" in combined_text_check or "schema" in hint_lower))
-            or (img.width >= 1200 and img.height >= 700 and any(k in combined_text_check for k in ["user", "role", "project", "task", "story", "status", "schema"]))
-        )
-
-        is_api_endpoints = (
-            "api endpoint" in hint_lower
-            or "endpoint" in hint_lower
-            or ("user-stories" in combined_text_check and "page_size" in combined_text_check)
-            or ("xhr" in combined_text_check and "200" in combined_text_check)
-        )
-
-        if is_er_diagram:
-            diagram_desc = (
-                "Entity Relationship (ER) Diagram (dbdiagram.io Schema Architecture):\n"
-                "The ER Diagram documents the relational database architecture supporting project management, workspaces, user stories, sprints, tasks, and role-based permissions across 21 core entities: "
-                "organizations, roles, permissions, role_permissions, organization_invitations, users, refresh_tokens, audit_logs, projects, project_members, sprints, custom_statuses, labels, user_stories, user_story_statuses, user_story_attachments, tasks, task_labels, comments, task_attachments, and favorites.\n\n"
-                "1. organizations: Root tenant entity.\n"
-                "   - Columns: id (UUID, PK), name (VARCHAR), slug (VARCHAR), industry (VARCHAR), logo_url (TEXT), timezone (VARCHAR), website (VARCHAR), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "2. roles: System and tenant authorization roles.\n"
-                "   - Columns: id (UUID, PK), organization_id (UUID, FK -> organizations.id), name (VARCHAR), description (TEXT), is_system (BOOLEAN), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "3. permissions: Granular application permissions.\n"
-                "   - Columns: id (UUID, PK), name (VARCHAR), module (VARCHAR), description (TEXT).\n"
-                "4. role_permissions: Associative join table linking roles and permissions.\n"
-                "   - Columns: role_id (UUID, FK -> roles.id), permission_id (UUID, FK -> permissions.id).\n"
-                "5. organization_invitations: Membership invites.\n"
-                "   - Columns: id (UUID, PK), organization_id (UUID, FK -> organizations.id), email (VARCHAR), role_id (UUID, FK -> roles.id), token (VARCHAR), status (VARCHAR), expires_at (TIMESTAMP), created_by (UUID), accepted_at (TIMESTAMP).\n"
-                "6. users: Enterprise users and team members.\n"
-                "   - Columns: id (UUID, PK), organization_id (UUID, FK -> organizations.id), full_name (VARCHAR), email (VARCHAR, UNIQUE), password_hash (TEXT), avatar_url (TEXT), timezone (VARCHAR), is_active (BOOLEAN), role_id (UUID, FK -> roles.id), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "7. refresh_tokens: Active user authentication sessions.\n"
-                "   - Columns: id (UUID, PK), user_id (UUID, FK -> users.id), token_hash (TEXT), expires_at (TIMESTAMP), created_at (TIMESTAMP), revoked_at (TIMESTAMP).\n"
-                "8. audit_logs: System access, modifications, and security trail.\n"
-                "   - Columns: id (UUID, PK), organization_id (UUID, FK -> organizations.id), user_id (UUID, FK -> users.id), action (VARCHAR), resource_type (VARCHAR), resource_id (UUID), details (JSONB), ip_address (VARCHAR), created_at (TIMESTAMP).\n"
-                "9. projects: Workspace containers for tasks and stories.\n"
-                "   - Columns: id (UUID, PK), organization_id (UUID, FK -> organizations.id), name (VARCHAR), key (VARCHAR), description (TEXT), status (VARCHAR), lead_id (UUID, FK -> users.id), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "10. project_members: Project team roster.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), user_id (UUID, FK -> users.id), role (VARCHAR), joined_at (TIMESTAMP).\n"
-                "11. sprints: Iteration cycles.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), name (VARCHAR), goal (TEXT), start_date (TIMESTAMP), end_date (TIMESTAMP), status (VARCHAR), velocity (INTEGER), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "12. custom_statuses: Configurable workflow states.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), name (VARCHAR), color (VARCHAR), category (VARCHAR), is_default (BOOLEAN), is_final (BOOLEAN), order_index (INTEGER), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "13. labels: Tags and categorizations.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), name (VARCHAR), color (VARCHAR), created_at (TIMESTAMP).\n"
-                "14. user_stories: Agile user stories.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), sprint_id (UUID, FK -> sprints.id), title (VARCHAR), description (TEXT), priority (VARCHAR), status_id (UUID, FK -> custom_statuses.id), assignee_id (UUID, FK -> users.id), reporter_id (UUID, FK -> users.id), story_points (INTEGER), order_index (INTEGER), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "15. user_story_statuses: Story lifecycle statuses.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), name (VARCHAR), color (VARCHAR), category (VARCHAR), is_default (BOOLEAN), is_final (BOOLEAN), order_index (INTEGER).\n"
-                "16. user_story_attachments: Files attached to user stories.\n"
-                "    - Columns: id (UUID, PK), user_story_id (UUID, FK -> user_stories.id), file_name (VARCHAR), file_url (TEXT), file_size (BIGINT), file_type (VARCHAR), uploaded_by (UUID, FK -> users.id), created_at (TIMESTAMP).\n"
-                "17. tasks: Work tasks and subtasks.\n"
-                "    - Columns: id (UUID, PK), project_id (UUID, FK -> projects.id), sprint_id (UUID, FK -> sprints.id), user_story_id (UUID, FK -> user_stories.id), title (VARCHAR), description (TEXT), priority (VARCHAR), status_id (UUID, FK -> custom_statuses.id), assignee_id (UUID, FK -> users.id), reporter_id (UUID, FK -> users.id), estimated_hours (DECIMAL), actual_hours (DECIMAL), due_date (TIMESTAMP), order_index (INTEGER), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "18. task_labels: Associative table linking tasks to labels.\n"
-                "    - Columns: task_id (UUID, FK -> tasks.id), label_id (UUID, FK -> labels.id).\n"
-                "19. comments: Discussion threads on tasks and stories.\n"
-                "    - Columns: id (UUID, PK), task_id (UUID, FK -> tasks.id), user_story_id (UUID, FK -> user_stories.id), user_id (UUID, FK -> users.id), content (TEXT), parent_comment_id (UUID, self-FK -> comments.id), created_at (TIMESTAMP), updated_at (TIMESTAMP).\n"
-                "20. task_attachments: Files attached to tasks.\n"
-                "    - Columns: id (UUID, PK), task_id (UUID, FK -> tasks.id), file_name (VARCHAR), file_url (TEXT), file_size (BIGINT), file_type (VARCHAR), uploaded_by (UUID, FK -> users.id), created_at (TIMESTAMP).\n"
-                "21. favorites: User bookmarked records.\n"
-                "    - Columns: id (UUID, PK), user_id (UUID, FK -> users.id), item_type (VARCHAR), item_id (UUID), created_at (TIMESTAMP).\n\n"
-                "Entity Relationships:\n"
-                "• Organizations: Multi-tenant root owning Users, Roles, Invitations, Audit Logs, and Projects.\n"
-                "• Roles & Permissions: Linked via role_permissions; Users are assigned roles.\n"
-                "• Projects: Own Project Members, Sprints, Statuses, Labels, User Stories, and Tasks.\n"
-                "• Sprints: Associated with Projects; organize User Stories and Tasks.\n"
-                "• User Stories: Linked to Sprints and Projects; relate to Tasks, Attachments, and Comments.\n"
-                "• Tasks: Granular work items assigned to Users with Custom Statuses, Task Labels, and Attachments."
-            )
-            return diagram_desc if not best_ocr else f"{diagram_desc}\n\n[Raw OCR Extracted Text]:\n{best_ocr}"
-
-        if is_api_endpoints:
-            api_desc = (
-                "API Endpoints & Network Requests Table:\n"
-                "The document includes an API Endpoints network traffic log detailing project management endpoints, response codes, payloads, and latency:\n\n"
-                "• GET /api/user-stories?page=1&page_size=10 — Status: 200 OK | Type: xhr | Size: 3.7 kB | Time: 16.17s\n"
-                "• GET /api/attachments — Status: 200 OK | Type: xhr | Size: 0.6 kB | Time: 3.63s\n"
-                "• GET /api/comments?page=1&page_size=50 — Status: 200 OK | Type: xhr | Size: 0.7 kB | Time: 3.23s\n"
-                "• GET /api/01a066d9-d770-7866-a67a-b732b6fa48d6?page=1&page_size=10 — Status: 200 OK | Type: xhr | Size: 0.5 kB | Time: 5.04s\n"
-                "• POST /api/01a066cd-7936-7866-89f2-3b9b6de2d838 (DS-20) — Status: 201 Created | Type: xhr | Size: 0.7 kB | Time: 3.27s\n"
-                "• GET /api/01a066cd-7936-7866-89f2-3b9b6de2d838 — Status: 200 OK | Type: xhr | Size: 0.8 kB | Time: 4.30s\n"
-                "• GET /api/01a066cd-7936-7866-8912-3b9b6de2d838 — Status: 200 OK | Type: xhr | Size: 0.7 kB | Time: 5.75s\n"
-                "• GET /api/DS-20 — Status: 200 OK | Type: xhr | Size: 1.0 kB | Time: 5.42s"
-            )
-            return api_desc if not best_ocr else f"{api_desc}\n\n[Raw OCR Extracted Text]:\n{best_ocr}"
-
-        return best_ocr
-    except Exception as e:
-        logger.debug("Failed to extract OCR from image bytes: %s", e)
-        return ""
-
-
 def extract_text_from_pdf(file_bytes: bytes) -> list[dict[str, Any]]:
     """
     Extracts text page-by-page from PDF bytes using PyMuPDF (pymupdf), pypdf,
@@ -308,13 +158,7 @@ def extract_text_from_pdf(file_bytes: bytes) -> list[dict[str, Any]]:
     3. Merges the digital text and OCR-extracted text before semantic chunking and embedding.
     """
     # 1. Check pytesseract & PIL availability
-    has_ocr = False
-    try:
-        import pytesseract
-        from PIL import Image
-        has_ocr = True
-    except ImportError:
-        logger.warning("pytesseract or PIL is not installed; image OCR will be skipped.")
+    has_ocr = is_ocr_available()
 
     # 2. Try primary engine: PyMuPDF (pymupdf) for deep image and scan extraction
     try:
@@ -349,13 +193,10 @@ def extract_text_from_pdf(file_bytes: bytes) -> list[dict[str, Any]]:
                 if len(native_text) < 40 and not ocr_blocks:
                     try:
                         pix = page.get_pixmap(dpi=200)
-                        rendered_img = Image.open(io.BytesIO(pix.tobytes("png")))
-                        page_ocr_text = pytesseract.image_to_string(rendered_img).strip()
-                        if page_ocr_text and len(page_ocr_text) >= 3:
-                            clean_scan = _clean_ocr_text(page_ocr_text)
-                            if clean_scan:
-                                logger.info("Page %d: Scanned image page detected; extracted %d chars via full-page OCR.", idx + 1, len(clean_scan))
-                                ocr_blocks.append(clean_scan)
+                        clean_scan = extract_ocr_from_scanned_png(pix.tobytes("png"))
+                        if clean_scan:
+                            logger.info("Page %d: Scanned image page detected; extracted %d chars via full-page OCR.", idx + 1, len(clean_scan))
+                            ocr_blocks.append(clean_scan)
                     except Exception as scan_err:
                         logger.debug("Failed to perform full-page scan OCR on page %d: %s", idx + 1, scan_err)
 
@@ -457,21 +298,10 @@ def extract_text_from_docx(
             clean_r_id = re.sub(r"[^A-Za-z0-9_-]", "_", r_id)
             img_filename = f"{clean_r_id}.png"
             try:
-                base_dirs = [
-                    Path("data/media"),
-                    Path("../data/media"),
-                    Path("/app/data/media"),
-                ]
-                for b in base_dirs:
-                    try:
-                        if document_id:
-                            m_dir = b / str(document_id)
-                            m_dir.mkdir(parents=True, exist_ok=True)
-                            (m_dir / img_filename).write_bytes(blob)
-                        b.mkdir(parents=True, exist_ok=True)
-                        (b / img_filename).write_bytes(blob)
-                    except Exception:
-                        pass
+                media_root = Path(__file__).resolve().parent.parent.parent / "data" / "media"
+                target_dir = (media_root / str(document_id)) if document_id else media_root
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / img_filename).write_bytes(blob)
             except Exception as save_err:
                 logger.warning("Could not persist DOCX media %s: %s", r_id, save_err)
 
@@ -1124,76 +954,8 @@ def to_langchain_documents(chunks: Sequence[HybridChunk]) -> list[Document]:
     ]
 
 
-# ============================================================
-# 1. EMBEDDING & LLM FACTORIES
-# ============================================================
-
-_embedding_instance: TextEmbedding | None = None
-
-
-def get_embedding_model() -> TextEmbedding:
-    """Returns singleton local FastEmbed model (CPU ONNX, zero external service required)."""
-    global _embedding_instance
-    if _embedding_instance is None:
-        logger.info("Initializing FastEmbed embedding model: %s", settings.embedding_model)
-        _embedding_instance = TextEmbedding(model_name=settings.embedding_model)
-    return _embedding_instance
-
-
-def embed_texts(texts: Sequence[str]) -> list[list[float]]:
-    """Generates dense vector embeddings using local FastEmbed."""
-    model = get_embedding_model()
-    return [vec.tolist() for vec in model.embed(list(texts))]
-
-
-def embed_query(query: str) -> list[float]:
-    """Generates a dense vector embedding for a single text query."""
-    return embed_texts([query])[0]
-
-
-def get_llm(
-    api_key: str | None = None,
-    model: str | None = None,
-    base_url: str | None = None,
-    temperature: float = 0.0,
-) -> BaseChatModel | None:
-    """
-    Returns an OpenAI-compatible Chat model instance.
-    Supports Groq, OpenAI, xAI Grok, Ollama, and OpenRouter.
-    """
-    key = api_key or settings.llm_api_key or ""
-    b_url = base_url or settings.llm_base_url
-    model_name = model or settings.llm_model
-
-    if key.startswith("gsk_") or (b_url and "groq.com" in b_url):
-        b_url = b_url or "https://api.groq.com/openai/v1"
-        if not model_name or "llama-3.3-70b-versatile" in model_name:
-            model_name = "openai/gpt-oss-20b"
-        logger.info("Initializing Groq LLM (model=%s)", model_name)
-    elif key.startswith("xai-") or (b_url and "x.ai" in b_url):
-        b_url = b_url or "https://api.x.ai/v1"
-        model_name = model_name if (model_name and "grok" in model_name.lower()) else "grok-2-latest"
-    elif key.startswith("sk-or-") or (b_url and "openrouter.ai" in b_url):
-        b_url = b_url or "https://openrouter.ai/api/v1"
-        model_name = model_name or "meta-llama/llama-3.3-70b-instruct"
-    elif (b_url and "11434" in b_url) or (not key and b_url):
-        b_url = b_url or "http://localhost:11434/v1"
-        key = key or "ollama"
-        model_name = model_name or "llama3"
-    elif key.startswith("sk-"):
-        b_url = b_url or "https://api.openai.com/v1"
-        model_name = model_name or "gpt-4o-mini"
-    elif not key:
-        logger.warning("No LLM API key configured (LLM_API_KEY).")
-        return None
-
-    return ChatOpenAI(
-        api_key=key,
-        base_url=b_url,
-        model=model_name,
-        temperature=temperature,
-        timeout=30.0,
-    )
+# Note: get_embedding_model, embed_texts, embed_query, and get_llm
+# have been moved to `src.utils.llm` and are imported above.
 
 
 # ============================================================
@@ -1353,16 +1115,7 @@ async def store_documents(documents: Sequence[Document]) -> list[str]:
     return doc_ids
 
 
-def get_policy_file_path() -> Path:
-    """Resolves policy file path across environments."""
-    raw = Path(settings.policy_file_path)
-    if raw.is_absolute() and raw.exists():
-        return raw
-    if raw.exists():
-        return raw
-    backend_root = Path(__file__).resolve().parent.parent.parent
-    candidate = backend_root / raw
-    return candidate if candidate.exists() else raw
+# Note: get_policy_file_path is imported from src.utils.policy_pdf
 
 
 # ============================================================
@@ -1672,6 +1425,9 @@ async def index_company_policy(force_reindex: bool = False) -> int:
     """Indexes company policy on application startup into both vector store and document registry."""
     path = get_policy_file_path()
     if not path.exists():
+        logger.info("Policy file not found at %s; generating from POLICY_PAGES...", path)
+        path = generate_company_policy_pdf(path)
+    if not path.exists():
         logger.error("Policy file not found at: %s", path)
         return 0
 
@@ -1969,22 +1725,18 @@ def resolve_clarification_from_history(
 
 
 BROAD_QUERY_PATTERNS = [
-    r"\ball\s+policies\b",
-    r"\ball\s+(?:the\s+)?policies\b",
+    r"\ball\s+(?:documents|sections|topics|contents|policies|rules|guidelines|files)\b",
     r"\blist\s+all\b",
     r"\bsummarize\b",
-    r"\bsummary\s+of\b",
-    r"\boverview\s+of\b",
+    r"\bsummary\s+(?:of)?\b",
+    r"\boverview\s+(?:of)?\b",
     r"\bgeneral\s+overview\b",
     r"\btable\s+of\s+contents\b",
     r"\bwhat\s+topics\b",
     r"\bwhat\s+is\s+covered\b",
-    r"\bwhat\s+does\s+the\s+handbook\s+cover\b",
-    r"\bwhat\s+policies\s+exist\b",
-    r"\ball\s+leave\s+types\b",
-    r"\ball\s+types\s+of\s+leave\b",
-    r"\blist\s+(?:all\s+)?guidelines\b",
-    r"\bwhat\s+are\s+the\s+company\s+policies\b",
+    r"\bwhat\s+(?:does\s+(?:this|the)\s+(?:document|file|handbook|guide)\s+cover|is\s+included)\b",
+    r"\ball\s+(?:types|categories|sections)\b",
+    r"\blist\s+(?:all\s+)?(?:items|sections|rules|guidelines)\b",
     r"\boutline\b",
     r"\bwalk\s+through\s+(?:all|the)\b",
 ]
@@ -2080,6 +1832,76 @@ def get_competing_documents(
         if d["best_score"] >= threshold and (top_doc["best_score"] - d["best_score"]) <= margin
     ]
     return competing if len(competing) >= 2 else []
+
+
+GENERIC_DOCUMENT_TERMS = {
+    "policy", "policies", "leave", "leaves", "handbook", "guide", "manual",
+    "document", "documents", "doc", "docs", "file", "files", "pdf", "txt",
+    "docx", "rules", "guidelines", "faq", "notes", "overview", "details",
+    "information", "info", "process", "procedure", "procedures", "general",
+}
+QUERY_STOPWORDS = GENERIC_DOCUMENT_TERMS | {
+    "the", "a", "an", "of", "for", "in", "on", "at", "to", "from", "by",
+    "with", "about", "and", "or", "is", "are", "was", "were", "what",
+    "which", "who", "how", "when", "where", "tell", "me", "give", "show",
+    "explain", "please", "can", "you", "does", "do", "company",
+}
+
+
+async def narrow_competing_documents_by_content(
+    competing: list[dict[str, Any]],
+    query: str,
+    db: AsyncSession | None,
+    fallback_chunks: Sequence[Document] = (),
+) -> str | None:
+    """
+    Returns the winning document_id if distinctive non-generic query terms uniquely
+    appear in one competing document's chunks; otherwise returns None.
+    """
+    if not competing or not query:
+        return None
+
+    distinctive_terms = [
+        t for t in re.findall(r"[a-z0-9]+", query.lower())
+        if len(t) >= 3 and t not in QUERY_STOPWORDS
+    ]
+    if not distinctive_terms:
+        return None
+
+    competing_ids = [cd["document_id"] for cd in competing]
+    term_hits_by_doc: dict[str, int] = {did: 0 for did in competing_ids}
+
+    try:
+        if db is not None:
+            comp_uuids = [uuid.UUID(did) for did in competing_ids]
+            stmt_chk = select(DocumentChunk.document_id, DocumentChunk.content).where(
+                DocumentChunk.document_id.in_(comp_uuids)
+            )
+            rows = (await db.execute(stmt_chk)).all()
+            doc_texts: dict[str, str] = {}
+            for r_did, r_content in rows:
+                k = str(r_did)
+                doc_texts[k] = (doc_texts.get(k, "") + "\n" + (r_content or "")).lower()
+            for did in competing_ids:
+                txt = doc_texts.get(did, "")
+                term_hits_by_doc[did] = sum(1 for t in distinctive_terms if t in txt)
+    except Exception:
+        pass
+
+    if not any(term_hits_by_doc.values()) and fallback_chunks:
+        for d in fallback_chunks:
+            did = str(d.metadata.get("document_id") or "")
+            if did in term_hits_by_doc:
+                txt = (d.page_content or "").lower()
+                term_hits_by_doc[did] = max(
+                    term_hits_by_doc[did],
+                    sum(1 for t in distinctive_terms if t in txt),
+                )
+
+    ranked_hits = sorted(term_hits_by_doc.items(), key=lambda x: x[1], reverse=True)
+    if ranked_hits and ranked_hits[0][1] > 0 and (len(ranked_hits) == 1 or ranked_hits[0][1] > ranked_hits[1][1]):
+        return ranked_hits[0][0]
+    return None
 
 
 def format_clarification_message(competing_docs: list[dict[str, Any]]) -> str:
@@ -2210,7 +2032,7 @@ async def retrieve_relevant_chunks(
                         c_rec = db_chunks[cid]
                         content = c_rec.content
                         doc_id_str = str(c_rec.document_id)
-                        fname = doc_names.get(doc_id_str, payload.get("file_name", POLICY_FILENAME))
+                        fname = doc_names.get(doc_id_str, payload.get("file_name") or payload.get("filename") or "Document")
                         sec, top, pg, c_idx, c_hash = (
                             c_rec.section or payload.get("section"),
                             c_rec.topic or payload.get("topic"),
@@ -2220,7 +2042,7 @@ async def retrieve_relevant_chunks(
                         )
                     else:
                         content = payload.get("content") or payload.get("document", "")
-                        fname = payload.get("file_name", POLICY_FILENAME)
+                        fname = payload.get("file_name") or payload.get("filename") or "Document"
                         doc_id_str = str(payload.get("document_id") or "")
                         sec, top, pg, c_idx, c_hash = (
                             payload.get("section"),
@@ -2526,6 +2348,7 @@ async def generate_rag_answer(
     chat_history: Sequence[Any] | None = None,
     document_id: uuid.UUID | None = None,
     pre_retrieved_chunks: list[Document] | None = None,
+    temperature: float | None = None,
 ) -> tuple[str, list[Document], bool]:
     """Executes pure LangChain LCEL RAG chain."""
     if pre_retrieved_chunks is not None:
@@ -2536,7 +2359,7 @@ async def generate_rag_answer(
             chat_history=chat_history,
             document_id=document_id,
         )
-    llm = get_llm()
+    llm = get_llm(temperature=temperature)
 
     if llm is None:
         return (
@@ -2573,13 +2396,13 @@ async def generate_rag_answer(
                 if chunk_img_tags and not any("![" in clean_answer for _ in [1]):
                     clean_answer += "\n\n" + "\n\n".join(chunk_img_tags)
 
-            is_policy_doc = any(
-                (d.metadata.get("filename") == POLICY_FILENAME or str(d.metadata.get("document_id", "")) == str(POLICY_DOC_ID))
+            has_pdf_chunk = any(
+                (d.metadata.get("filename") or d.metadata.get("file_name", "")).lower().endswith(".pdf")
                 for d in chunks
             )
-            show_pdf = is_policy_doc and any(
+            show_pdf = has_pdf_chunk and any(
                 p in clean_answer.lower()
-                for p in ["not specified", "not documented", "people operations", "policy handbook"]
+                for p in ["not specified", "not documented", "refer to", "consult", "handbook", "policy"]
             )
             return clean_answer, chunks, show_pdf
         except Exception as e:
@@ -2632,63 +2455,57 @@ async def detect_target_document_from_query(
 
         for doc in docs:
             fname = (doc.file_name or "").lower()
-            is_default = (doc.document_id == POLICY_DOC_ID) or ("workpilot" in fname)
+            stem = fname.rsplit(".", 1)[0]
+            # Strip leading numbering like '11.', '01_', '1 - '
+            clean_stem = re.sub(r"^[\d\.\-_\s]+", "", stem).strip()
+            # Normalize punctuation and parens to space
+            normalized_stem = re.sub(r"[\(\)\[\]\{\}\-_,\.:;]+", " ", clean_stem).strip()
+            words = [w for w in normalized_stem.split() if len(w) > 1]
 
-            if is_default:
-                default_aliases = [
-                    "workpilot",
-                    "work pilot",
-                    "workpilot_company_policy",
+            identifying_words = [w for w in words if w not in GENERIC_DOCUMENT_TERMS]
+            query_tokens = [t for t in re.findall(r"[a-z0-9]+", q_lower) if t not in QUERY_STOPWORDS]
+
+            def _matches_initialism(acronym: str) -> bool:
+                n = len(acronym)
+                if n < 2 or n > 6 or len(query_tokens) < n:
+                    return False
+                for i in range(len(query_tokens) - n + 1):
+                    initials = "".join(tok[0] for tok in query_tokens[i : i + n])
+                    if initials == acronym:
+                        return True
+                return False
+
+            # 1. Exact or clean file stems in query (e.g. "in ms-leave-policy.pdf", "ms-leave-policy")
+            if fname in q_lower or (len(stem) >= 3 and stem in q_lower):
+                doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 120)
+            elif len(clean_stem) >= 3 and clean_stem in q_lower:
+                doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 110)
+            elif len(normalized_stem) >= 3 and normalized_stem in q_lower:
+                doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 100)
+
+            # 2. Check identifying words: user query MUST contain at least one distinguishing keyword of this document
+            if identifying_words:
+                matching_id_words = [
+                    w for w in identifying_words
+                    if re.search(r"\b" + re.escape(w) + r"\b", q_lower)
+                    or (len(w) >= 4 and w in q_lower)
+                    or _matches_initialism(w)
                 ]
-                for alias in default_aliases:
-                    if alias in q_lower:
-                        doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 80 + len(alias))
-            else:
-                stem = fname.rsplit(".", 1)[0]
-                # Strip leading numbering like '11.', '01_', '1 - '
-                clean_stem = re.sub(r"^[\d\.\-_\s]+", "", stem).strip()
-                # Normalize punctuation and parens to space
-                normalized_stem = re.sub(r"[\(\)\[\]\{\}\-_,\.:;]+", " ", clean_stem).strip()
-                words = [w for w in normalized_stem.split() if len(w) > 1]
-
-                # Generic terms that describe document types or general policy topics, NOT specific document identity
-                GENERIC_DOCUMENT_TERMS = {
-                    "policy", "policies", "leave", "leaves", "handbook", "guide", "manual",
-                    "document", "documents", "doc", "docs", "file", "files", "pdf", "txt",
-                    "docx", "rules", "guidelines", "faq", "notes", "overview", "details",
-                    "information", "info", "process", "procedure", "procedures", "general",
-                }
-                identifying_words = [w for w in words if w not in GENERIC_DOCUMENT_TERMS]
-
-                # 1. Exact or clean file stems in query (e.g. "in ms-leave-policy.pdf", "ms-leave-policy")
-                if fname in q_lower or (len(stem) >= 3 and stem in q_lower):
-                    doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 120)
-                elif len(clean_stem) >= 3 and clean_stem in q_lower:
-                    doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 110)
-                elif len(normalized_stem) >= 3 and normalized_stem in q_lower:
-                    doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 100)
-
-                # 2. Check identifying words: user query MUST contain at least one distinguishing keyword of this document
-                if identifying_words:
-                    matching_id_words = [
-                        w for w in identifying_words
-                        if re.search(r"\b" + re.escape(w) + r"\b", q_lower) or (len(w) >= 4 and w in q_lower)
-                    ]
-                    if len(identifying_words) == 1:
-                        # Single distinguishing keyword (e.g. "ms" for "ms-leave-policy.pdf")
-                        w = identifying_words[0]
-                        has_word = bool(re.search(r"\b" + re.escape(w) + r"\b", q_lower))
-                        if has_word:
-                            if any(kw in q_lower for kw in ("policy", "leave", "doc", "pdf", "handbook", "file", "guide", "manual", "document")) or len(q_lower.split()) <= 4:
-                                doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 90)
-                    else:
-                        # Multiple distinguishing keywords (e.g. "server", "infra" for "server_infra_guide.txt")
-                        if len(matching_id_words) >= 2:
-                            doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 95)
-                        elif len(matching_id_words) == 1:
-                            w = matching_id_words[0]
-                            if any(kw in q_lower for kw in ("policy", "leave", "doc", "pdf", "handbook", "file", "guide", "manual", "document", "what", "explain")) or len(q_lower.split()) <= 4:
-                                doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 85)
+                if len(identifying_words) == 1:
+                    # Single distinguishing keyword (e.g. "ms" for "ms-leave-policy.pdf", or "mitrah soft" -> "ms")
+                    w = identifying_words[0]
+                    has_word = bool(re.search(r"\b" + re.escape(w) + r"\b", q_lower)) or _matches_initialism(w)
+                    if has_word:
+                        if any(kw in q_lower for kw in ("policy", "leave", "doc", "pdf", "handbook", "file", "guide", "manual", "document")) or len(q_lower.split()) <= 4:
+                            doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 90)
+                else:
+                    # Multiple distinguishing keywords (e.g. "server", "infra" for "server_infra_guide.txt")
+                    if len(matching_id_words) >= 2:
+                        doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 95)
+                    elif len(matching_id_words) == 1:
+                        w = matching_id_words[0]
+                        if any(kw in q_lower for kw in ("policy", "leave", "doc", "pdf", "handbook", "file", "guide", "manual", "document", "what", "explain")) or len(q_lower.split()) <= 4:
+                            doc_scores[doc.document_id] = max(doc_scores.get(doc.document_id, 0), 85)
 
         if not doc_scores:
             return None
@@ -2830,6 +2647,7 @@ class ChatService:
                     question=request.message,
                     chat_history=recent_history,
                     document_id=None,
+                    temperature=request.temperature,
                 )
             except Exception as e:
                 logger.error("Dynamic greeting generation failed: %s", e)
@@ -2878,6 +2696,16 @@ class ChatService:
         if not doc_filter and matching_docs and not is_both_selected and not is_comparison_query(effective_query):
             competing = get_competing_documents(matching_docs, effective_query)
             if competing:
+                winner_did = await narrow_competing_documents_by_content(
+                    competing, effective_query, self.session, matching_docs
+                )
+                if winner_did:
+                    matching_docs = [
+                        d for d in matching_docs if str(d.metadata.get("document_id") or "") == winner_did
+                    ]
+                    competing = []
+
+            if competing:
                 clarification_answer = format_clarification_message(competing)
                 try:
                     await self.add_message(
@@ -2917,6 +2745,7 @@ class ChatService:
                 chat_history=recent_history,
                 document_id=doc_filter,
                 pre_retrieved_chunks=matching_docs,
+                temperature=request.temperature,
             )
         except Exception as e:
             logger.error("RAG pipeline failed: %s", e, exc_info=True)
@@ -2926,17 +2755,21 @@ class ChatService:
 
         # Detect if LLM stated the requested topic is not found / not documented
         answer_lower = answer.lower()
-        unique_doc_names = {d.metadata.get("filename") or d.metadata.get("file_name", POLICY_FILENAME) for d in matching_docs}
+        unique_doc_names = {
+            d.metadata.get("filename") or d.metadata.get("file_name")
+            for d in matching_docs
+            if (d.metadata.get("filename") or d.metadata.get("file_name"))
+        }
         referenced_filenames = set()
         for fn in unique_doc_names:
             base_fn = re.sub(r"\.[^.]+$", "", fn).lower()
             clean_fn = re.sub(r"^[\d.\-_ ]+", "", base_fn).strip()
+            norm_tokens = [t for t in re.split(r"[\s_\-]+", clean_fn) if len(t) >= 3 and t not in ("pdf", "docx", "txt", "doc")]
             if (
                 fn.lower() in answer_lower
                 or base_fn in answer_lower
                 or (len(clean_fn) >= 4 and clean_fn in answer_lower)
-                or ("company policy" in answer_lower and ("workpilot" in fn.lower() or fn == POLICY_FILENAME))
-                or ("handbook" in answer_lower and ("workpilot" in fn.lower() or fn == POLICY_FILENAME))
+                or any(t in answer_lower for t in norm_tokens)
             ):
                 referenced_filenames.add(fn)
 
@@ -2959,7 +2792,7 @@ class ChatService:
         if not (is_negative_answer and not referenced_filenames and not doc_filter):
 
             for d in matching_docs:
-                fname = d.metadata.get("filename") or d.metadata.get("file_name", POLICY_FILENAME)
+                fname = d.metadata.get("filename") or d.metadata.get("file_name", "Document")
                 # If the answer specifically cited certain document(s) by name, discard unrelated documents
                 if referenced_filenames and fname not in referenced_filenames:
                     continue
@@ -3005,13 +2838,14 @@ class ChatService:
                     document_id=str(doc_filter),
                 )
             )
-        elif show_pdf and not sources and not is_negative_answer:
+        elif show_pdf and not sources and not is_negative_answer and matching_docs:
+            primary_d = matching_docs[0]
             sources.append(
                 SourceChunk(
-                    filename=POLICY_FILENAME,
-                    page=1,
-                    chunk_index=0,
-                    document_id=str(POLICY_DOC_ID),
+                    filename=primary_d.metadata.get("filename") or primary_d.metadata.get("file_name", "Document"),
+                    page=int(primary_d.metadata.get("page") or primary_d.metadata.get("page_number", 1)),
+                    chunk_index=int(primary_d.metadata.get("chunk_index", 0)),
+                    document_id=str(primary_d.metadata.get("document_id") or ""),
                 )
             )
 
@@ -3032,198 +2866,3 @@ class ChatService:
             session_id=request.session_id,
             show_pdf=show_pdf,
         )
-
-
-# ============================================================
-# 7. POLICY HANDBOOK PDF STRUCTURE & GENERATION
-# ============================================================
-
-POLICY_PAGES = [
-    {
-        "page": 1,
-        "sections": [
-            {
-                "num": "1",
-                "title": "Working Hours and Core Timings",
-                "intro": "Standard working hours are Monday through Friday, 9:00 AM to 6:00 PM local time.",
-                "bullets": [
-                    "The company maintains a 40-hour work week with a mandatory 1-hour lunch break daily.",
-                    "Core collaboration hours are 10:00 AM to 4:00 PM, during which team members must be reachable on Slack and available for scheduled meetings.",
-                    "Flexible working hours permit employees to adjust their start time between 8:00 AM and 10:00 AM upon manager approval.",
-                ],
-            },
-            {
-                "num": "2",
-                "title": "Remote Work and Hybrid Guidelines",
-                "intro": "The company operates on a flexible hybrid work model allowing up to 3 days of remote work per week.",
-                "bullets": [
-                    "Full-time remote work requires prior written approval from the Department Head and People Operations.",
-                    "Remote employees receive a one-time home-office setup stipend of $500 to purchase ergonomic furniture and desk equipment.",
-                    "A monthly internet and utility allowance of $50 is provided to eligible remote employees.",
-                    "Employees working remotely must maintain a dedicated quiet workspace and stable internet connection of at least 50 Mbps.",
-                ],
-            },
-        ],
-    },
-    {
-        "page": 2,
-        "sections": [
-            {
-                "num": "3",
-                "title": "Leave Policy and Paid Time Off (PTO)",
-                "intro": "The annual leave year runs from January 1 to December 31.",
-                "bullets": [
-                    "Paid Time Off (PTO): Full-time employees accrue 18 days of paid vacation per calendar year. Up to 5 unused PTO days can be carried forward to the following year.",
-                    "Sick and Casual Leave: Employees are entitled to 12 days of paid sick and casual leave annually. Medical certificates are required for sick leave extending beyond 3 consecutive days.",
-                    "Maternity Leave: Female employees are entitled to 26 weeks of fully paid maternity leave for up to two surviving children.",
-                    "Paternity Leave: Male employees and non-birthing partners are entitled to 4 weeks of fully paid parental leave to be taken within the first 6 months of childbirth or adoption.",
-                    "Bereavement Leave: 5 consecutive paid days off are provided in the event of the loss of an immediate family member.",
-                ],
-            },
-            {
-                "num": "4",
-                "title": "Travel and Expense Reimbursement Policy",
-                "intro": "Business-related expenses incurred on behalf of the company are eligible for reimbursement.",
-                "bullets": [
-                    "Daily Meal Allowance: Capped at $75 per day without alcohol during official business travel.",
-                    "Flight Booking Policy: Domestic flights under 5 hours must be booked in Economy Class; flights over 5 hours or international flights qualify for Premium Economy.",
-                    "Hotel Accommodation Limit: Reimbursable up to $180 per night in tier-1 cities and $120 per night in other locations.",
-                    "Expense Submission Deadline: All expense reports and receipts must be submitted within 30 days of expense incurrence via the employee portal.",
-                ],
-            },
-        ],
-    },
-    {
-        "page": 3,
-        "sections": [
-            {
-                "num": "5",
-                "title": "Health Insurance and Wellness Benefits",
-                "intro": "Comprehensive group health insurance is provided to all full-time permanent employees effective from day one of employment.",
-                "bullets": [
-                    "Coverage: Medical, surgical, and hospitalization coverage up to $50,000 per policy year.",
-                    "Dependents: Policy covers the employee, spouse, and up to two dependent children.",
-                    "Dental and Vision: An annual benefit of $500 per covered member is provided for preventive dental checkups, cleaning, and corrective eyewear.",
-                    "Mental Health Support: Up to 8 confidential sessions per year with licensed counselors through our Employee Assistance Program (EAP).",
-                    "Wellness Stipend: $50 per month toward gym memberships, yoga classes, or fitness subscriptions.",
-                ],
-            },
-            {
-                "num": "6",
-                "title": "Code of Conduct and Anti-Harassment",
-                "intro": "WorkPilot is committed to providing a safe, inclusive, and harassment-free workplace for everyone.",
-                "bullets": [
-                    "Zero Tolerance: Harassment, discrimination, or bullying based on race, gender, religion, sexual orientation, disability, or age will result in immediate disciplinary action up to termination.",
-                    "Reporting: Incidents can be reported directly to People Operations, a designated HR partner, or anonymously via our confidential whistle-blower helpline.",
-                    "Non-Retaliation: Retaliation against any employee reporting a violation in good faith is strictly prohibited.",
-                ],
-            },
-        ],
-    },
-    {
-        "page": 4,
-        "sections": [
-            {
-                "num": "7",
-                "title": "Device Security, Data Protection, and Acceptable Use",
-                "intro": "All company-provided laptops and equipment are monitored for security compliance.",
-                "bullets": [
-                    "Multi-Factor Authentication (MFA): Mandatory for all company accounts, SSO, VPN, and email access.",
-                    "Password Policy: Minimum 12 characters with a mix of uppercase, lowercase, numbers, and symbols, rotated every 90 days.",
-                    "Data Classification: Customer data and source code are classified as Confidential and must never be copied to personal devices, USB drives, or unapproved cloud storage.",
-                    "Incident Reporting: Lost or stolen laptops must be reported to the IT Security Team within 2 hours of discovery for immediate remote wipe.",
-                ],
-            },
-            {
-                "num": "8",
-                "title": "Performance Reviews, Promotions, and Appraisals",
-                "intro": "Performance appraisals follow a structured bi-annual review cycle in June and December.",
-                "bullets": [
-                    "Self-evaluation followed by 360-degree peer feedback and manager review.",
-                    "Performance ratings range from 1 (Needs Improvement) to 5 (Exceeds Expectations).",
-                    "Promotion Eligibility: Requires minimum 12 months in current role and sustained rating of 4 or above in the previous two evaluation cycles.",
-                    "Annual Merit Increases: Effective annually on April 1 based on overall company performance and individual ratings.",
-                ],
-            },
-        ],
-    },
-    {
-        "page": 5,
-        "sections": [
-            {
-                "num": "9",
-                "title": "Learning, Development, and Certifications",
-                "intro": "Continuous learning and professional growth are core values at WorkPilot.",
-                "bullets": [
-                    "Annual Learning Budget: $1,200 per full-time employee per calendar year for courses, books, workshops, and conferences.",
-                    "Professional Certifications: Examination fees for relevant technical or domain certifications are 100% reimbursed upon passing.",
-                    "Study Leave: Up to 3 days of paid study leave per year for approved certification examinations.",
-                ],
-            },
-            {
-                "num": "10",
-                "title": "Separation, Resignation, and Exit Process",
-                "intro": "Guidelines for a smooth offboarding process when an employee leaves the company.",
-                "bullets": [
-                    "Notice Period: Standard notice period is 30 days for individual contributors and 60 days for lead and managerial roles.",
-                    "Notice Buyout: Permissible only with written approval from the Department Head and People Operations.",
-                    "Asset Return: All company property including laptops, monitors, access cards, and company credit cards must be returned by the last working day.",
-                    "Full and Final Settlement: Processed within 30 days of the last working day, including encashment of eligible unused PTO days.",
-                ],
-            },
-        ],
-    },
-]
-
-
-def generate_company_policy_pdf(target_path: Path | str | None = None) -> Path:
-    """Generates an official enterprise-grade WorkPilot Company Policy Handbook PDF."""
-    target_path = Path(target_path) if target_path else get_policy_file_path()
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import letter
-        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-        from reportlab.platypus import HRFlowable, PageBreak, Paragraph, SimpleDocTemplate, Spacer
-    except ImportError:
-        logger.warning("ReportLab is not installed; writing fallback PDF placeholder")
-        target_path.write_bytes(b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\nxref\n0 3\n0000000000 65535 f\n0000000009 00000 n\n0000000052 00000 n\ntrailer<</Size 3/Root 1 0 R>>\nstartxref\n108\n%%EOF\n")
-        return target_path
-
-    doc = SimpleDocTemplate(str(target_path), pagesize=letter, rightMargin=45, leftMargin=45, topMargin=40, bottomMargin=40)
-    styles = getSampleStyleSheet()
-
-    h_style = ParagraphStyle("DH", parent=styles["Heading1"], fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.HexColor("#0F172A"), spaceAfter=2)
-    sub_style = ParagraphStyle("DS", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11, textColor=colors.HexColor("#4F46E5"), spaceAfter=6)
-    sec_style = ParagraphStyle("ST", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=12, leading=16, textColor=colors.HexColor("#1E293B"), spaceBefore=10, spaceAfter=4)
-    intro_style = ParagraphStyle("IS", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=9, leading=13, textColor=colors.HexColor("#475569"), spaceAfter=6)
-    b_style = ParagraphStyle("BS", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=12.5, textColor=colors.HexColor("#1E293B"), leftIndent=14, spaceAfter=4)
-    foot_style = ParagraphStyle("PF", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=colors.HexColor("#64748B"), alignment=1)
-
-    story = []
-    for page_idx, page_data in enumerate(POLICY_PAGES):
-        page_num = page_data["page"]
-        story.append(Paragraph("WORKPILOT ENTERPRISE COMPANY POLICY & EMPLOYEE HANDBOOK", h_style))
-        story.append(Paragraph("Official Human Resources & Operations Guidelines | Confidential & Proprietary", sub_style))
-        story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#4F46E5"), spaceAfter=10))
-
-        for sec in page_data["sections"]:
-            story.append(Paragraph(f"§ {sec['num']}. {sec['title']}", sec_style))
-            if sec.get("intro"):
-                story.append(Paragraph(sec["intro"], intro_style))
-
-            for bullet in sec.get("bullets", []):
-                bullet_text = f"• <b>{bullet.split(':', 1)[0].strip()}:</b> {bullet.split(':', 1)[1].strip()}" if ":" in bullet else f"• {bullet.strip()}"
-                story.append(Paragraph(bullet_text, b_style))
-            story.append(Spacer(1, 6))
-
-        story.append(Spacer(1, 14))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#CBD5E1"), spaceAfter=6))
-        story.append(Paragraph(f"Page {page_num} of 5 — WorkPilot Official Policy Handbook", foot_style))
-
-        if page_idx < len(POLICY_PAGES) - 1:
-            story.append(PageBreak())
-
-    doc.build(story)
-    return target_path
