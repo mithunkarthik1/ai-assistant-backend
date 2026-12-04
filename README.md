@@ -138,7 +138,7 @@ backend/
 | **Chat** | `GET /api/v1/chat/history` | Retrieve conversation history by `session_id` / `document_id` |
 | **Documents** | `POST /api/v1/documents/upload` | Upload PDF, DOCX, MD, or TXT for incremental indexing |
 | | `GET /api/v1/documents` | List registered documents with status and chunk counts |
-| | `GET /api/v1/documents/default/file` | Stream the default document file inline (PDF, DOCX, MD, TXT, etc.) |
+| | `GET /api/v1/documents/sample-document` | Stream the sample document inline for viewing or download |
 | | `GET /api/v1/documents/{document_id}` | Inspect document metadata and indexed chunks |
 | | `GET /api/v1/documents/{document_id}/pages` | Structured document pages for the handbook viewer |
 | | `GET /api/v1/documents/{document_id}/media/{image_name}` | Serve extracted DOCX diagram/image assets |

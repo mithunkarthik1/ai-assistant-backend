@@ -82,26 +82,26 @@ async def get_chat_history(
 
 
 @documents_router.get(
-    "/default/file",
-    summary="Download or view the default document file",
+    "/sample-document",
+    summary="Download or view the sample document",
 )
-async def get_default_document_file(
+async def get_sample_document(
     current_user: dict[str, Any] | None = Depends(get_optional_current_user),
 ) -> FileResponse:
     """
-    Serves the configured default document file (PDF, DOCX, TXT, MD, etc.) for inline browser viewing.
+    Serves the preloaded sample document file (PDF, DOCX, TXT, MD, etc.) for inline browser viewing.
     """
     try:
         file_path = get_policy_file_path()
         if not file_path.exists():
-            logger.info("Default document file not found on disk; generating fallback copy...")
+            logger.info("Sample document file not found on disk; generating fallback copy...")
             generate_company_policy_pdf(file_path)
 
         if not file_path.exists():
-            logger.error("Default document file could not be found or generated at: %s", file_path)
+            logger.error("Sample document file could not be found or generated at: %s", file_path)
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Default document file not found.",
+                detail="Sample document file not found.",
             )
 
         fname = file_path.name
@@ -128,10 +128,10 @@ async def get_default_document_file(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error serving default document file: %s", e, exc_info=True)
+        logger.error("Error serving sample document file: %s", e, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An error occurred while accessing the default document file.",
+            detail="An error occurred while accessing the sample document file.",
         ) from e
 
 @documents_router.post(
