@@ -7,16 +7,13 @@ services:
       dockerfile: Dockerfile
     container_name: mock_project_api
     restart: unless-stopped
-    command: ["uvicorn", "src.project_api_mock.main:app", "--host", "0.0.0.0", "--port", "9000"]
+    env_file:
+      - .env
+    command: ["sh", "-c", "uvicorn src.project_api_mock.main:app --host $${PROJECT_API_HOST:-0.0.0.0} --port $${PROJECT_API_PORT:-9000}"]
     ports:
-      - "9000:9000"
+      - "${PROJECT_API_PORT:-9000}:${PROJECT_API_PORT:-9000}"
     volumes:
       - ./src:/app/src
-    # healthcheck:
-    #   test: ["CMD", "curl", "-f", "http://localhost:9000/api/v1/projects/PROJ-123"]
-    #   interval: 3s
-    #   timeout: 3s
-    #   retries: 5
 
   backend:
     build:
@@ -25,7 +22,7 @@ services:
     container_name: rag_backend
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      - "${BACKEND_PORT:-8001}:${BACKEND_PORT:-8001}"
     env_file:
       - .env
     # depends_on:

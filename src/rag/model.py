@@ -8,10 +8,7 @@ from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from src.core.config import settings
 from src.database.connection import Base
-
-DEFAULT_DOC_ID = uuid.UUID(settings.policy_doc_id)
 
 
 class Document(Base):

@@ -1,5 +1,5 @@
 """
-Embedding and LLM Factory Utilities.
+Embedding and LLM Factory Helpers.
 Provides singleton FastEmbed text embedding generation and OpenAI-compatible
 chat model initialization configured from application settings.
 """
@@ -15,7 +15,7 @@ from langchain_openai import ChatOpenAI
 
 from src.core.config import settings
 
-logger = logging.getLogger("src.utils.llm")
+logger = logging.getLogger("src.utils.llm_helper")
 
 _embedding_instance: TextEmbedding | None = None
 
@@ -47,38 +47,24 @@ def get_llm(
     temperature: float | None = None,
 ) -> BaseChatModel | None:
     """
-    Returns an OpenAI-compatible Chat model instance.
-    Supports Groq, OpenAI, xAI Grok, Ollama, and OpenRouter.
+    Returns an OpenAI-compatible Chat model instance configured directly
+    from environment settings (LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_TEMPERATURE).
     """
-    key = api_key or settings.llm_api_key or ""
-    b_url = base_url or settings.llm_base_url
-    model_name = model or settings.llm_model
+    key = (api_key or settings.llm_api_key or "").strip()
+    b_url = (base_url or settings.llm_base_url or "").strip() or None
+    model_name = (model or settings.llm_model or "").strip()
     effective_temp = settings.llm_temperature if temperature is None else temperature
 
-    if key.startswith("gsk_") or (b_url and "groq.com" in b_url):
-        b_url = b_url or "https://api.groq.com/openai/v1"
-        if not model_name or "llama-3.3-70b-versatile" in model_name:
-            model_name = "openai/gpt-oss-20b"
-        logger.info("Initializing Groq LLM (model=%s, temp=%.2f)", model_name, effective_temp)
-    elif key.startswith("xai-") or (b_url and "x.ai" in b_url):
-        b_url = b_url or "https://api.x.ai/v1"
-        model_name = model_name if (model_name and "grok" in model_name.lower()) else "grok-2-latest"
-    elif key.startswith("sk-or-") or (b_url and "openrouter.ai" in b_url):
-        b_url = b_url or "https://openrouter.ai/api/v1"
-        model_name = model_name or "meta-llama/llama-3.3-70b-instruct"
-    elif (b_url and "11434" in b_url) or (not key and b_url):
-        b_url = b_url or "http://localhost:11434/v1"
-        key = key or "ollama"
-        model_name = model_name or "llama3"
-    elif key.startswith("sk-"):
-        b_url = b_url or "https://api.openai.com/v1"
-        model_name = model_name or "gpt-4o-mini"
-    elif not key:
-        logger.warning("No LLM API key configured (LLM_API_KEY).")
+    if not key and not b_url:
+        logger.warning("No LLM API key or base URL configured (LLM_API_KEY / LLM_BASE_URL).")
+        return None
+
+    if not model_name:
+        logger.warning("No LLM model configured (LLM_MODEL).")
         return None
 
     return ChatOpenAI(
-        api_key=key,
+        api_key=key or "local",
         base_url=b_url,
         model=model_name,
         temperature=effective_temp,

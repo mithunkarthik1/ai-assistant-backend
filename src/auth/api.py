@@ -1,11 +1,10 @@
+import logging
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import logging
-# from src.core.config import logger
 from src.database import get_db
-from src.auth.dependancy import get_current_user, require_role
+from src.auth.dependancy import get_current_user
 from src.auth.schema import (
     APIResponse,
     LoginRequest,
@@ -16,7 +15,6 @@ from src.auth.schema import (
 )
 from src.auth.service import AuthService
 
-# logger = get_logger(__name__)
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
@@ -175,51 +173,3 @@ async def logout(refresh_data: RefreshTokenRequest, db: AsyncSession = Depends(g
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal server error",
         )
-
-
-# @router.get("/admin/profile")
-# async def admin_profile(
-#     current_user: dict[str, Any] = Depends(require_role("admin")),
-# ):
-#     try:
-#         return {
-#             "status_code": status.HTTP_200_OK,
-#             "message": "Admin profile retrieved successfully",
-#             "data": {
-#                 "user_id": current_user.get("sub"),
-#                 "email": current_user.get("email"),
-#                 "role": current_user.get("role"),
-#             },
-#         }
-#     except HTTPException:
-#         raise
-#     except Exception as e:
-#         logger.exception("Error accessing admin profile")
-#         raise HTTPException(
-#             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-#             detail="Internal server error",
-#         )
-
-
-# @router.get("/user/profile")
-# async def user_profile(
-#     current_user: dict[str, Any] = Depends(require_role("user")),
-# ):
-#     try:
-#         return {
-#             "status_code": status.HTTP_200_OK,
-#             "message": "User profile retrieved successfully",
-#             "data": {
-#                 "user_id": current_user.get("sub"),
-#                 "email": current_user.get("email"),
-#                 "role": current_user.get("role"),
-#             },
-#         }
-#     except HTTPException:
-#         raise
-#     except Exception as e:
-#         logger.exception("Error accessing user profile")
-#         raise HTTPException(
-#             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-#             detail="Internal server error",
-#         )

@@ -18,7 +18,6 @@ from src.rag.schema import (
 from src.rag.service import (
     ChatService,
     ExtractionError,
-    POLICY_DOC_ID,
     POLICY_FILENAME,
     delete_document,
     get_document_detail,
@@ -53,16 +52,21 @@ async def get_chat_history(
     Retrieves chronological message history for the active conversation.
     """
     try:
-        service = ChatService(db)
         doc_uuid = None
         if document_id:
             try:
                 doc_uuid = uuid.UUID(document_id)
-            except Exception:
-                pass
+            except ValueError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid document UUID format.",
+                ) from e
+        service = ChatService(db)
         history = await service.get_history(document_id=doc_uuid, session_id=session_id)
         logger.debug("Retrieved %d history items for user %s", len(history), current_user.get("sub"))
         return history
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Failed to fetch chat history: %s", e, exc_info=True)
         raise HTTPException(
@@ -216,7 +220,7 @@ async def list_documents(
                 file_type=d.file_type,
                 status=d.status,
                 chunk_count=d.chunk_count,
-                is_default=(d.document_id == POLICY_DOC_ID or d.file_name == POLICY_FILENAME),
+                is_default=(d.file_name == POLICY_FILENAME),
                 created_at=d.created_at,
                 updated_at=d.updated_at,
             )
@@ -273,7 +277,7 @@ async def get_document(
             file_type=doc.file_type,
             status=doc.status,
             chunk_count=doc.chunk_count,
-            is_default=(doc.document_id == POLICY_DOC_ID),
+            is_default=(doc.file_name == POLICY_FILENAME),
             created_at=doc.created_at,
             updated_at=doc.updated_at,
         )
@@ -307,71 +311,72 @@ async def get_document_pages_endpoint(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document UUID.") from e
 
-    if doc_uuid == POLICY_DOC_ID or str(doc_uuid) == "00000000-0000-0000-0000-000000000002":
-        return {
-            "document_id": str(doc_uuid),
-            "file_name": POLICY_FILENAME,
-            "is_default": True,
-            "pages": POLICY_PAGES,
-        }
+    try:
+        doc, chunks = await get_document_detail(doc_uuid, db)
+        if not doc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document '{document_id}' not found.")
 
-    doc, chunks = await get_document_detail(doc_uuid, db)
-    if not doc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document '{document_id}' not found.")
+        if doc.file_name == POLICY_FILENAME:
+            return {
+                "document_id": str(doc.document_id),
+                "file_name": POLICY_FILENAME,
+                "is_default": True,
+                "pages": POLICY_PAGES,
+            }
 
-    if doc.file_name == POLICY_FILENAME:
+        # Group chunks by page_number
+        page_map: dict[int, list[dict[str, Any]]] = {}
+        is_markdown = (doc.file_type or "").lower() in ("md", "markdown") or doc.file_name.lower().endswith((".md", ".markdown"))
+        for c in chunks:
+            pg = c.page_number or 1
+            if pg not in page_map:
+                page_map[pg] = []
+            is_plain_pdf = (doc.file_type or "").lower() == "pdf" and "```" not in (c.content or "")
+            normalized_content = normalize_extracted_pdf_text(c.content) if is_plain_pdf and c.content else (c.content or "")
+            page_map[pg].append({
+                "chunk_id": c.chunk_id,
+                "section": c.section or "Section",
+                "topic": c.topic or "General",
+                "content": normalized_content,
+            })
+
+        structured_pages = []
+        for pg_num in sorted(page_map.keys()):
+            chk_list = page_map[pg_num]
+            sec_names = list(dict.fromkeys(chk["section"] for chk in chk_list if chk["section"]))
+            full_page_text = "\n\n".join(chk["content"] for chk in chk_list)
+            title = sec_names[0] if sec_names else f"Page {pg_num}"
+            structured_pages.append({
+                "page_number": pg_num,
+                "title": title,
+                "sections": sec_names,
+                "content": full_page_text,
+                "chunks": chk_list,
+            })
+
+        if not structured_pages:
+            structured_pages = [{
+                "page_number": 1,
+                "title": doc.file_name,
+                "sections": [],
+                "content": "No textual content available for this document.",
+            }]
+
         return {
             "document_id": str(doc.document_id),
-            "file_name": POLICY_FILENAME,
-            "is_default": True,
-            "pages": POLICY_PAGES,
+            "file_name": doc.file_name,
+            "file_type": doc.file_type or ("md" if is_markdown else "txt"),
+            "is_default": False,
+            "pages": structured_pages,
         }
-
-    # Group chunks by page_number
-    page_map: dict[int, list[dict[str, Any]]] = {}
-    is_markdown = (doc.file_type or "").lower() in ("md", "markdown") or doc.file_name.lower().endswith((".md", ".markdown"))
-    for c in chunks:
-        pg = c.page_number or 1
-        if pg not in page_map:
-            page_map[pg] = []
-        is_plain_pdf = (doc.file_type or "").lower() == "pdf" and "```" not in (c.content or "")
-        normalized_content = normalize_extracted_pdf_text(c.content) if is_plain_pdf and c.content else (c.content or "")
-        page_map[pg].append({
-            "chunk_id": c.chunk_id,
-            "section": c.section or "Section",
-            "topic": c.topic or "General",
-            "content": normalized_content,
-        })
-
-    structured_pages = []
-    for pg_num in sorted(page_map.keys()):
-        chk_list = page_map[pg_num]
-        sec_names = list(dict.fromkeys(chk["section"] for chk in chk_list if chk["section"]))
-        full_page_text = "\n\n".join(chk["content"] for chk in chk_list)
-        title = sec_names[0] if sec_names else f"Page {pg_num}"
-        structured_pages.append({
-            "page_number": pg_num,
-            "title": title,
-            "sections": sec_names,
-            "content": full_page_text,
-            "chunks": chk_list,
-        })
-
-    if not structured_pages:
-        structured_pages = [{
-            "page_number": 1,
-            "title": doc.file_name,
-            "sections": [],
-            "content": "No textual content available for this document.",
-        }]
-
-    return {
-        "document_id": str(doc.document_id),
-        "file_name": doc.file_name,
-        "file_type": doc.file_type or ("md" if is_markdown else "txt"),
-        "is_default": False,
-        "pages": structured_pages,
-    }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to fetch document pages for '%s': %s", document_id, e, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve document pages.",
+        ) from e
 
 
 @documents_router.get(
@@ -390,46 +395,56 @@ async def get_document_media(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document ID format.") from e
 
-    clean_name = Path(image_name).name
-    backend_media = Path(__file__).resolve().parent.parent.parent / "data" / "media"
-    candidates = [
-        backend_media / str(doc_uuid) / clean_name,
-        backend_media / clean_name,
-        Path("data/media") / str(doc_uuid) / clean_name,
-        Path("data/media") / clean_name,
-        Path("/app/data/media") / str(doc_uuid) / clean_name,
-        Path("/app/data/media") / clean_name,
-        Path("/app/data") / clean_name,
-    ]
+    try:
+        clean_name = Path(image_name).name
+        backend_media = Path(__file__).resolve().parent.parent.parent / "data" / "media"
+        candidates = [
+            backend_media / str(doc_uuid) / clean_name,
+            backend_media / clean_name,
+            Path("data/media") / str(doc_uuid) / clean_name,
+            Path("data/media") / clean_name,
+            Path("/app/data/media") / str(doc_uuid) / clean_name,
+            Path("/app/data/media") / clean_name,
+            Path("/app/data") / clean_name,
+        ]
 
-    target_file: Path | None = None
-    for p in candidates:
-        if p.exists() and p.is_file():
-            target_file = p
-            break
+        target_file: Path | None = None
+        for p in candidates:
+            if p.exists() and p.is_file():
+                target_file = p
+                break
 
-    if not target_file:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Media image '{clean_name}' not found for document '{document_id}'."
+        if not target_file:
+            logger.warning("Media image '%s' not found for document '%s'.", clean_name, document_id)
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Media image '{clean_name}' not found for document '{document_id}'.",
+            )
+
+        ext = target_file.suffix.lower()
+        media_types = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+        }
+        content_type = media_types.get(ext, "image/png")
+
+        return FileResponse(
+            path=str(target_file),
+            media_type=content_type,
+            headers={"Cache-Control": "public, max-age=86400"},
         )
-
-    ext = target_file.suffix.lower()
-    media_types = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".gif": "image/gif",
-        ".svg": "image/svg+xml",
-    }
-    content_type = media_types.get(ext, "image/png")
-
-    return FileResponse(
-        path=str(target_file),
-        media_type=content_type,
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to serve media '%s' for document '%s': %s", image_name, document_id, e, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve document media.",
+        ) from e
 
 
 @documents_router.delete(
@@ -449,12 +464,6 @@ async def delete_doc(
         doc_uuid = uuid.UUID(document_id)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document UUID format.") from e
-
-    if doc_uuid == POLICY_DOC_ID or str(doc_uuid) == "00000000-0000-0000-0000-000000000002":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The default company policy document is protected and cannot be deleted.",
-        )
 
     try:
         deleted = await delete_document(doc_uuid, db)
