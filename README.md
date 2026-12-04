@@ -209,3 +209,40 @@ Verify health & run tests:
 Invoke-RestMethod http://localhost:8001/health
 .\.venv\Scripts\pytest.exe tests/test_assistant.py -q
 ```
+
+---
+
+## Sample `curl` Requests
+
+### 1. Login (Get JWT Access Token)
+
+```bash
+curl -X POST http://localhost:8001/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{
+    "email_address": "user@example.com",
+    "password": "YourPassword@123"
+  }'
+```
+
+*(Copy `data.access_token` from the response into `<ACCESS_TOKEN>` below; register first via `POST /api/v1/auth/signin` if needed.)*
+
+### 2. Ask a RAG Policy Question
+
+```bash
+curl -X POST http://localhost:8001/api/v1/assistant/chat \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": "What is the PTO carry-forward limit and remote work stipend?",
+    "session_id": "demo-session-1"
+  }'
+```
+
+### 3. Upload a Document for Incremental Indexing
+
+```bash
+curl -X POST http://localhost:8001/api/v1/documents/upload \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -F "file=@data/WorkPilot_Company_Policy.pdf"
+```
