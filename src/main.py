@@ -10,12 +10,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from src.agents.api import router as agents_router
 from src.assistant.api import router as assistant_router
 from src.core.config import settings
 from src.database.connection import engine, init_db
 from src.database.qdrant import qdrant_service
-from src.rag.api import documents_router, rag_router, router as chat_router
+from src.rag.api import documents_router, router as chat_router
 from src.auth.api import router as auth_router
 from src.rag.service import index_company_policy
 
@@ -111,12 +110,8 @@ async def health_check() -> dict[str, Any]:
     }
 
 
-# Include RAG router at /api/v1 (standard REST prefix), /api, and root for full frontend compatibility
+# Include application routers under /api/v1
 app.include_router(chat_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
-app.include_router(rag_router, prefix="/api/v1")
-app.include_router(rag_router)
-# Separate agentic workflow; the existing chat/RAG router remains unchanged.
-app.include_router(agents_router, prefix="/api/v1")
 app.include_router(assistant_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")

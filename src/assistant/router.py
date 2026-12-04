@@ -36,63 +36,71 @@ _PROJECT_LOOKUP_TERMS = (
 )
 _PROJECT_ACTION_TERMS = ("status", "owner", "milestone", "milestones", "details", "progress")
 
-_POLICY_TERMS = (
-    "policy",
-    "policies",
-    "handbook",
-    "guide",
-    "manual",
-    "documentation",
+_DOCUMENT_RETRIEVAL_TERMS = (
     "document",
     "documents",
-    "uploaded",
-    "upload",
-    "pdf",
+    "documentation",
+    "doc",
+    "docs",
     "file",
     "files",
+    "pdf",
+    "docx",
+    "txt",
+    "handbook",
+    "manual",
+    "guide",
+    "guidelines",
+    "guideline",
+    "policy",
+    "policies",
     "spec",
+    "specs",
+    "specification",
+    "specifications",
     "report",
+    "reports",
     "knowledge base",
     "kb",
-    "pto",
-    "leave",
-    "sick",
-    "casual leave",
-    "maternity",
-    "paternity",
-    "bereavement",
-    "remote work",
-    "hybrid",
-    "working hours",
-    "expense",
-    "reimbursement",
-    "insurance",
-    "health benefit",
-    "dental",
-    "vision",
-    "gym",
-    "wellness",
-    "password",
-    "mfa",
-    "vpn",
-    "harassment",
-    "posh",
-    "notice period",
-    "resignation",
-    "promotion",
-    "learning budget",
-    "study leave",
-    "laptop",
-    "hardware",
-    "guideline",
-    "guidelines",
+    "uploaded",
+    "upload",
     "rule",
     "rules",
     "procedure",
     "procedures",
+    "sop",
+    "protocol",
+    "protocols",
+    "standard",
+    "standards",
+    "pto",
+    "leave",
+    "leaves",
+    "vacation",
+    "holiday",
+    "holidays",
+    "benefit",
+    "benefits",
+    "payroll",
+    "salary",
+    "compensation",
+    "expense",
+    "expenses",
+    "reimbursement",
+    "reimbursements",
+    "insurance",
+    "attendance",
+    "conduct",
+    "notice period",
+    "resignation",
+    "invoice",
+    "invoices",
+    "audit",
+    "compliance",
     "contract",
     "agreement",
     "clause",
+    "clauses",
     "summary",
     "summarize",
     "diagram",
@@ -101,6 +109,11 @@ _POLICY_TERMS = (
     "chart",
     "ocr",
     "table",
+    "figure",
+    "exhibit",
+    "appendix",
+    "section",
+    "chapter",
 )
 
 _GENERAL_KNOWLEDGE_TERMS = (
@@ -241,9 +254,22 @@ def classify_request(
         and has_project_action
     )
 
-    # 1. Document / Knowledge Base checks
-    has_policy_terms = any(term in lower for term in _POLICY_TERMS)
-    has_known_doc = bool(known_documents and any(doc.lower() in lower for doc in known_documents))
+    # 1. Dynamic Document / Knowledge Base checks
+    known_doc_tokens = set()
+    if known_documents:
+        for doc in known_documents:
+            stem = doc.rsplit(".", 1)[0].lower()
+            tokens = re.findall(r"[a-z0-9]+", stem)
+            known_doc_tokens.update(t for t in tokens if len(t) >= 3 and t not in ("pdf", "docx", "doc", "txt"))
+
+    has_doc_terms = any(term in lower for term in _DOCUMENT_RETRIEVAL_TERMS)
+    has_known_doc = bool(
+        known_documents
+        and (
+            any(doc.lower() in lower for doc in known_documents)
+            or any(re.search(r"\b" + re.escape(t) + r"\b", lower) for t in known_doc_tokens)
+        )
+    )
     has_file_ref = any(ext in lower for ext in (".pdf", ".txt", ".docx", ".doc"))
 
     # 2. General Knowledge / Conceptual definition checks (e.g. "what is endpoint", "what is python")
@@ -254,10 +280,9 @@ def classify_request(
         re.search(r"\b" + re.escape(t) + r"\b", lower) for t in _GENERAL_KNOWLEDGE_TERMS
     )
     if (has_general_coding or is_general_definition) and not has_known_doc and not has_file_ref and not has_project_id and not mentions_project:
-        specific_policy_match = any(
-            p in lower for p in ("pto", "leave", "handbook", "policy", "sick leave", "notice period", "resignation", "loss of pay", "wfh")
-        )
-        if not specific_policy_match:
+        # If user explicitly asked for document elements (table, diagram, policy, doc) or known doc keywords, don't hijack as direct
+        has_doc_signal = has_doc_terms or bool(known_doc_tokens and any(t in lower for t in known_doc_tokens))
+        if not has_doc_signal:
             return RouteDecision(route="direct", reason="General conceptual definition or programming knowledge query.")
 
     # 3. Follow-up / Anaphoric resolution using history
@@ -296,12 +321,12 @@ def classify_request(
             reason="Technical specification or document element explanation request.",
         )
 
-    # 5. Standard Document & Policy Routing
+    # 5. Standard Document & Knowledge Base Routing
     if (has_known_doc or has_file_ref) and not (has_project_id and mentions_project):
         return RouteDecision(route="policy", reason="Document or file reference detected.")
 
-    if has_policy_terms and not has_project_id and not mentions_project:
-        return RouteDecision(route="policy", reason="Company policy terminology detected.")
+    if has_doc_terms and not has_project_id and not mentions_project:
+        return RouteDecision(route="policy", reason="Knowledge base or document terminology detected.")
 
     # 6. Project Management checks
     if has_project_id or refers_to_current_project:
@@ -317,14 +342,14 @@ def classify_request(
             reason="A project lookup was detected but no project ID is available.",
         )
 
-    if has_project_action and not has_policy_terms:
+    if has_project_action and not has_doc_terms:
         return RouteDecision(
             route="clarification",
             reason="The request appears to ask for project-specific data but has no project context.",
         )
 
-    if has_policy_terms:
-        return RouteDecision(route="policy", reason="Company policy terminology detected.")
+    if has_doc_terms:
+        return RouteDecision(route="policy", reason="Knowledge base or document terminology detected.")
 
     return RouteDecision(route="direct", reason="No policy or project-specific intent detected.")
 

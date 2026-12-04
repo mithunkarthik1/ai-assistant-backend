@@ -60,6 +60,10 @@ class AppSettings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("AGENT_LLM_BASE_URL", "LLM_BASE_URL"),
     )
+    llm_temperature: float = Field(
+        default=0.0,
+        validation_alias=AliasChoices("AGENT_LLM_TEMPERATURE", "LLM_TEMPERATURE"),
+    )
 
     embedding_provider: str = Field(
         default="fastembed",
