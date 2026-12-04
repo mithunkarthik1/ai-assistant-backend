@@ -1,5 +1,5 @@
 """
-Optical Character Recognition (OCR) Utilities.
+Optical Character Recognition (OCR) Helpers.
 Extracts and cleans text from embedded images, scanned PDF pages, and diagrams
 using PyTesseract and Pillow.
 """
@@ -10,7 +10,7 @@ import io
 import logging
 import re
 
-logger = logging.getLogger("src.utils.ocr")
+logger = logging.getLogger("src.utils.ocr_helper")
 
 
 def is_ocr_available() -> bool:
@@ -25,9 +25,7 @@ def is_ocr_available() -> bool:
 
 
 def _clean_ocr_text(text: str) -> str:
-    """
-    Cleans raw OCR text by removing stray symbol lines and noise.
-    """
+    """Cleans raw OCR text by removing stray symbol lines and noise."""
     if not text:
         return ""
     cleaned_lines = []
@@ -36,10 +34,8 @@ def _clean_ocr_text(text: str) -> str:
         if not trimmed:
             continue
         alnums = re.findall(r"[A-Za-z0-9]", trimmed)
-        # Drop lines that are pure symbols or single punctuation marks
         if len(alnums) < 2 and len(trimmed) < 4:
             continue
-        # Drop lines with excessive non-alphanumeric noise (> 75% symbols)
         if len(trimmed) >= 4 and (len(alnums) / len(trimmed)) < 0.25:
             continue
         cleaned_lines.append(trimmed)
@@ -55,13 +51,18 @@ def extract_ocr_from_scanned_png(png_bytes: bytes) -> str:
         import pytesseract
         from PIL import Image
     except ImportError:
+        logger.warning("pytesseract or PIL is not installed; scanned page OCR skipped.")
         return ""
 
-    rendered_img = Image.open(io.BytesIO(png_bytes))
-    page_ocr_text = pytesseract.image_to_string(rendered_img).strip()
-    if page_ocr_text and len(page_ocr_text) >= 3:
-        return _clean_ocr_text(page_ocr_text)
-    return ""
+    try:
+        rendered_img = Image.open(io.BytesIO(png_bytes))
+        page_ocr_text = pytesseract.image_to_string(rendered_img).strip()
+        if page_ocr_text and len(page_ocr_text) >= 3:
+            return _clean_ocr_text(page_ocr_text)
+        return ""
+    except Exception as exc:
+        logger.warning("Failed to run OCR on scanned PNG bytes: %s", exc)
+        return ""
 
 
 def extract_ocr_from_image_bytes(img_bytes: bytes, context_hint: str = "") -> str:
@@ -83,7 +84,6 @@ def extract_ocr_from_image_bytes(img_bytes: bytes, context_hint: str = "") -> st
         if img.width < 25 or img.height < 25:
             return ""
 
-        # Handle alpha channel (transparency in PNGs)
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
             bg = Image.new("RGB", img.size, (255, 255, 255))
             if img.mode == "P":
@@ -93,7 +93,6 @@ def extract_ocr_from_image_bytes(img_bytes: bytes, context_hint: str = "") -> st
         elif img.mode != "RGB":
             img = img.convert("RGB")
 
-        # Multi-pass OCR
         text3 = pytesseract.image_to_string(img, config="--psm 3").strip()
         text6 = pytesseract.image_to_string(img, config="--psm 6").strip()
         text11 = pytesseract.image_to_string(img, config="--psm 11").strip()
@@ -109,9 +108,8 @@ def extract_ocr_from_image_bytes(img_bytes: bytes, context_hint: str = "") -> st
         candidates = [text3, text6, text11, text_up]
         best_ocr = _clean_ocr_text(max(candidates, key=len))
 
-        # Check if this image represents a Database Entity Relationship (ER) Diagram
         hint_lower = context_hint.lower()
-        combined_text_check = (hint_lower + " " + best_ocr.lower())
+        combined_text_check = hint_lower + " " + best_ocr.lower()
         is_er_diagram = (
             "er diagram" in hint_lower
             or "entity relationship" in hint_lower

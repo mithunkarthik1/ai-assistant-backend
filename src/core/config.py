@@ -11,6 +11,22 @@ class AppSettings(BaseSettings):
         default="WorkPilot AI Assistant",
         validation_alias=AliasChoices("APP_NAME"),
     )
+    backend_host: str = Field(
+        default="0.0.0.0",
+        validation_alias=AliasChoices("BACKEND_HOST", "HOST"),
+    )
+    backend_port: int = Field(
+        default=8001,
+        validation_alias=AliasChoices("BACKEND_PORT", "PORT"),
+    )
+    project_api_host: str = Field(
+        default="0.0.0.0",
+        validation_alias=AliasChoices("PROJECT_API_HOST"),
+    )
+    project_api_port: int = Field(
+        default=9000,
+        validation_alias=AliasChoices("PROJECT_API_PORT"),
+    )
     database_url: str = Field(
         default="postgresql+psycopg://postgres:12345678@localhost:5432/chatbot_db",
         validation_alias=AliasChoices("DATABASE_URL"),
@@ -18,10 +34,6 @@ class AppSettings(BaseSettings):
     policy_file_path: str = Field(
         default="data/WorkPilot_Company_Policy.pdf",
         validation_alias=AliasChoices("POLICY_FILE_PATH"),
-    )
-    policy_doc_id: str = Field(
-        default="00000000-0000-0000-0000-000000000002",
-        validation_alias=AliasChoices("POLICY_DOC_ID"),
     )
     chunk_size: int = Field(
         default=1000,

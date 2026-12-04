@@ -84,8 +84,8 @@ class UnifiedAssistantService:
                 chat_svc = rag_factory(db)
                 await chat_svc.add_message(role="user", content=request.message, session_id=session_id)
                 await chat_svc.add_message(role="assistant", content=agent_response.answer, session_id=session_id)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to save greeting history: %s", e)
             return AssistantResponse(
                 answer=agent_response.answer,
                 route="direct",
@@ -103,8 +103,8 @@ class UnifiedAssistantService:
         try:
             from src.rag.service import detect_target_document_from_query
             target_doc_id = await detect_target_document_from_query(request.message, db)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Target document detection skipped: %s", e)
 
         if is_both_selected:
             logger.info("Unified assistant request session_id=%s selected BOTH documents for '%s'", session_id, resolved_message)
@@ -153,14 +153,15 @@ class UnifiedAssistantService:
             from src.rag.service import get_documents
             docs = await get_documents(db)
             known_doc_names = [d.file_name for d in docs if d.file_name]
-        except Exception:
+        except Exception as e:
+            logger.warning("Could not fetch document names for router classification: %s", e)
             known_doc_names = []
 
         decision = None
         if not self._is_mock_rag:
             try:
                 from src.assistant.router import classify_request_with_model
-                from src.rag.service import get_llm
+                from src.utils.llm_helper import get_llm
                 llm = get_llm()
                 if llm:
                     decision = await classify_request_with_model(
@@ -197,8 +198,8 @@ class UnifiedAssistantService:
                 chat_svc = rag_factory(db)
                 await chat_svc.add_message(role="user", content=request.message, session_id=session_id)
                 await chat_svc.add_message(role="assistant", content=answer, session_id=session_id)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to save project clarification message: %s", e)
             return AssistantResponse(
                 answer=answer,
                 route="clarification",
@@ -257,8 +258,8 @@ class UnifiedAssistantService:
                     chat_svc = rag_factory(db)
                     await chat_svc.add_message(role="user", content=request.message, session_id=session_id)
                     await chat_svc.add_message(role="assistant", content=clarification_answer, session_id=session_id)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("Failed to save document clarification message: %s", e)
                 return AssistantResponse(
                     answer=clarification_answer,
                     route="clarification",

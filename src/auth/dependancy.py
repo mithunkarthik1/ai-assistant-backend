@@ -1,4 +1,5 @@
 import functools
+import logging
 from typing import Any, Callable
 from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -7,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.database import get_db
 from src.auth.service import AuthService
 from src.utils.helper import decode_token
+
+logger = logging.getLogger(__name__)
 
 
 security = HTTPBearer(auto_error=False)
@@ -32,12 +35,13 @@ async def get_current_user(
 
     try:
         payload = decode_token(token)
-    except Exception:
+    except Exception as exc:
+        logger.warning("JWT validation failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from exc
 
     if payload.get("type") != "access":
         raise HTTPException(
@@ -75,7 +79,8 @@ async def get_optional_current_user(
         if jti and await AuthService(db).is_token_blacklisted(jti):
             return None
         return payload
-    except Exception:
+    except Exception as exc:
+        logger.debug("Optional JWT ignored: %s", exc)
         return None
 
 
